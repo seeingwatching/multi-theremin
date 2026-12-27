@@ -1,0 +1,1396 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bass Theremin</title>
+<style>html,body{margin:0;height:100%;background:#111115}canvas{display:block;width:100vw;height:100vh;object-fit:contain;touch-action:none}</style>
+</head>
+<body>
+<canvas id="stage" width="1920" height="1080"></canvas>
+<script>
+function configModule(app) {
+  app.NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
+  app.SCALES = {
+    continuous: null,
+    minor_pentatonic: [0, 3, 5, 7, 10],
+    major_pentatonic: [0, 2, 4, 7, 9],
+    natural_minor: [0, 2, 3, 5, 7, 8, 10],
+    dorian: [0, 2, 3, 5, 7, 9, 10],
+    phrygian: [0, 1, 3, 5, 7, 8, 10],
+    blues: [0, 3, 5, 6, 7, 10],
+    chromatic: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+  };
+  app.PALETTES = {
+    fire: ['#4a0a2e', '#ff4a0d', '#ffe9a3'],
+    viridis: ['#440154', '#21918c', '#fde725'],
+    coolwarm: ['#3b4cc0', '#b7a9d6', '#b40426'],
+    mono: ['#333340', '#9a9aa6', '#ffffff']
+  };
+  // Defaults are the lightest setup: no camera, no extra visuals, no reverb
+  app.DEFAULTS = {
+    perf: 'eco', inputMode: 'touch', hold: false,
+    scale: 'minor_pentatonic', rootNote: 'C', baseOctave: 2, portamento: 0, yMapping: 'filter_only',
+    oscShape: 'triangle', subBass: 0, growl: 0,
+    distortion: 0, bitcrush: 0, delay: 0, reverb: 0,
+    volume: 0.5, compThreshold: -24, compRatio: 6, ceiling: -8,
+    themeColor: '#00F3FF', showWaveform: false, showParticles: false,
+    handCount: '2', playGate: 'fingers', trackSmoothing: 0.3, confidence: 0.6,
+    cameraOpacity: 0.6, mirrorFeed: true, showSkeleton: true,
+    thermalTrail: false, heatPalette: 'fire', heatLow: '#2a0a6b', heatMid: '#ff2d75', heatHigh: '#fff3b0',
+    heatSize: 36, heatStrength: 0.6, heatDecay: 0.6, heatDiffusion: 0.5,
+    clipLength: '10'
+  };
+  app.settings = Object.assign({}, app.DEFAULTS);
+  app.panels = { left: true, right: true, closed: { Effects: true, 'Hand tracking': true, 'Thermal trail': true }, scroll: { left: 0, right: 0 } };
+  app.PANEL_W = 270;
+
+  app.midiFreq = (m) => 440 * Math.pow(2, (m - 69) / 12);
+  app.midiName = (m) => app.NOTE_NAMES[((m % 12) + 12) % 12] + (Math.floor(m / 12) - 1);
+  app.rootMidi = () => (app.settings.baseOctave + 1) * 12 + Math.max(0, app.NOTE_NAMES.indexOf(app.settings.rootNote));
+  app.lanes = () => {
+    const steps = app.SCALES[app.settings.scale];
+    if (!steps) return [];
+    const out = [];
+    const count = Math.min(24, steps.length * 3 + 1);
+    for (let i = 0; i < count; i++) {
+      const midi = app.rootMidi() + Math.floor(i / steps.length) * 12 + steps[i % steps.length];
+      out.push({ midi, name: app.midiName(midi), freq: app.midiFreq(midi) });
+    }
+    return out;
+  };
+  app.pitchAt = (nx) => {
+    const lanes = app.lanes();
+    if (lanes.length) {
+      const lane = Math.max(0, Math.min(lanes.length - 1, Math.floor(nx * lanes.length)));
+      return { lane, freq: lanes[lane].freq, name: lanes[lane].name };
+    }
+    const midi = app.rootMidi() + Math.max(0, Math.min(1, nx)) * 30;
+    return { lane: -1, freq: app.midiFreq(midi), name: app.midiName(Math.round(midi)) };
+  };
+  // The part of the stage that is not covered by an open panel
+  app.playArea = () => {
+    const x = app.panels.left ? app.PANEL_W : 0;
+    const right = app.panels.right ? app.PANEL_W : 0;
+    return { x, w: app.canvas.width - x - right };
+  };
+}
+
+function audioModule(app) {
+  const MAX_VOICES = 10;
+  const voices = new Map();
+  let ac = null;
+  let n = null;
+  app.voices = voices;
+
+  function driveCurve(amount) {
+    const curve = new Float32Array(1024);
+    const k = amount * 30;
+    for (let i = 0; i < 1024; i++) {
+      const x = i / 511.5 - 1;
+      curve[i] = k ? (1 + k) * x / (1 + k * Math.abs(x)) : x;
+    }
+    return curve;
+  }
+  function crushCurve(amount) {
+    const curve = new Float32Array(4096);
+    const levels = Math.pow(2, 12 - amount * 10);
+    for (let i = 0; i < 4096; i++) {
+      const x = i / 2047.5 - 1;
+      curve[i] = amount ? Math.round(x * levels) / levels : x;
+    }
+    return curve;
+  }
+  // Brickwall: the output can never exceed the ceiling, whatever comes in
+  function ceilingCurve(db) {
+    const top = Math.pow(10, Math.min(-3, db) / 20);
+    const knee = top * 0.8;
+    const curve = new Float32Array(2049);
+    for (let i = 0; i < 2049; i++) {
+      const x = i / 1024 - 1;
+      const a = Math.abs(x);
+      const y = a <= knee ? a : knee + (top - knee) * Math.tanh((a - knee) / (top - knee));
+      curve[i] = Math.sign(x) * Math.min(top, y);
+    }
+    return curve;
+  }
+
+  function init() {
+    if (ac) {
+      if (ac.state !== 'running') ac.resume();
+      return;
+    }
+    const Ctor = window.AudioContext || window['webkitAudioContext'];
+    ac = new Ctor({ latencyHint: 'interactive' });
+    n = {
+      bus: ac.createGain(), drive: ac.createWaveShaper(), crush: ac.createWaveShaper(),
+      delay: ac.createDelay(1), feedback: ac.createGain(), delayWet: ac.createGain(),
+      reverbWet: ac.createGain(), reverb: null, master: ac.createGain(),
+      comp: ac.createDynamicsCompressor(), limiter: ac.createDynamicsCompressor(),
+      clip: ac.createWaveShaper(), analyser: ac.createAnalyser(),
+      lfo: ac.createOscillator(), lfoGain: ac.createGain()
+    };
+    n.analyser.fftSize = 256;
+    n.delay.delayTime.value = 0.28;
+    n.feedback.gain.value = 0.35;
+    n.bus.connect(n.drive);
+    n.drive.connect(n.crush);
+    n.crush.connect(n.master);
+    n.crush.connect(n.delay);
+    n.delay.connect(n.feedback);
+    n.feedback.connect(n.delay);
+    n.delay.connect(n.delayWet);
+    n.delayWet.connect(n.master);
+    n.reverbWet.connect(n.master);
+    n.master.connect(n.comp);
+    n.comp.connect(n.limiter);
+    n.limiter.connect(n.clip);
+    n.clip.connect(n.analyser);
+    n.analyser.connect(ac.destination);
+    n.limiter.ratio.value = 20;
+    n.limiter.knee.value = 0;
+    n.limiter.attack.value = 0.001;
+    n.limiter.release.value = 0.08;
+    n.lfo.frequency.value = 6;
+    n.lfo.connect(n.lfoGain);
+    n.lfo.start();
+    update();
+    ac.resume();
+  }
+
+  function update() {
+    if (!ac) return;
+    const s = app.settings;
+    const t = ac.currentTime;
+    n.master.gain.setTargetAtTime(s.volume, t, 0.02);
+    n.comp.threshold.value = s.compThreshold;
+    n.comp.ratio.value = s.compRatio;
+    n.comp.knee.value = 12;
+    n.comp.attack.value = 0.004;
+    n.comp.release.value = 0.2;
+    n.limiter.threshold.value = Math.min(-3, s.ceiling) - 2;
+    n.clip.curve = ceilingCurve(s.ceiling);
+    let drive = s.distortion;
+    if (s.yMapping === 'distortion_filter') {
+      let top = 0;
+      voices.forEach((v) => { top = Math.max(top, 1 - v.ny); });
+      drive = Math.min(1, drive + top * 0.4);
+    }
+    const key = Math.round(drive * 20) + ':' + Math.round(s.bitcrush * 20);
+    if (key !== n.curveKey) {
+      n.curveKey = key;
+      n.drive.curve = driveCurve(Math.round(drive * 20) / 20);
+      n.crush.curve = crushCurve(s.bitcrush);
+    }
+    n.delayWet.gain.setTargetAtTime(s.delay * 0.7, t, 0.02);
+    // The convolver is only built when reverb is actually used
+    if (s.reverb > 0 && !n.reverb) {
+      const len = Math.floor(ac.sampleRate * 1.4);
+      const ir = ac.createBuffer(2, len, ac.sampleRate);
+      for (let c = 0; c < 2; c++) {
+        const d = ir.getChannelData(c);
+        for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 3);
+      }
+      n.reverb = ac.createConvolver();
+      n.reverb.buffer = ir;
+      n.crush.connect(n.reverb);
+      n.reverb.connect(n.reverbWet);
+    }
+    n.reverbWet.gain.setTargetAtTime(s.reverb * 0.6, t, 0.02);
+    n.lfoGain.gain.value = s.growl * 80;
+    voices.forEach(shape);
+  }
+
+  function shape(v) {
+    if (!ac) return;
+    const s = app.settings;
+    const t = ac.currentTime;
+    const up = Math.max(0, Math.min(1, 1 - v.ny));
+    const glide = 0.005 + s.portamento / 3;
+    v.osc.type = s.oscShape;
+    v.osc.frequency.setTargetAtTime(v.freq, t, glide);
+    v.sub.frequency.setTargetAtTime(v.freq / 2, t, glide);
+    v.subGain.gain.setTargetAtTime(s.subBass, t, 0.02);
+    v.filter.frequency.setTargetAtTime(150 * Math.pow(2, up * 6), t, 0.02);
+    v.filter.Q.value = s.yMapping === 'filter_resonance' ? 1 + up * 9 : 2;
+    const level = (s.yMapping === 'volume_filter' ? 0.15 + up * 0.85 : 1) * 0.45 / Math.sqrt(Math.max(1, voices.size));
+    v.gain.gain.setTargetAtTime(level, t, 0.015);
+  }
+
+  function noteOn(id, nx, ny) {
+    if (voices.has(id)) return move(id, nx, ny);
+    if (voices.size >= MAX_VOICES) return;
+    init();
+    const v = Object.assign({ id, nx, ny, osc: ac.createOscillator(), sub: ac.createOscillator(), subGain: ac.createGain(), filter: ac.createBiquadFilter(), gain: ac.createGain() }, app.pitchAt(nx));
+    v.filter.type = 'lowpass';
+    v.gain.gain.value = 0;
+    v.osc.frequency.value = v.freq;
+    v.sub.frequency.value = v.freq / 2;
+    v.subGain.gain.value = 0;
+    v.osc.connect(v.filter);
+    v.sub.connect(v.subGain);
+    v.subGain.connect(v.filter);
+    v.filter.connect(v.gain);
+    v.gain.connect(n.bus);
+    n.lfoGain.connect(v.osc.detune);
+    v.osc.start();
+    v.sub.start();
+    voices.set(id, v);
+    update();
+    app.dirty = true;
+  }
+
+  function move(id, nx, ny) {
+    const v = voices.get(id);
+    if (!v) return;
+    Object.assign(v, { nx, ny }, app.pitchAt(nx));
+    shape(v);
+    if (app.settings.yMapping === 'distortion_filter') update();
+    app.dirty = true;
+  }
+
+  function noteOff(id) {
+    const v = voices.get(id);
+    if (!v) return;
+    voices.delete(id);
+    const t = ac.currentTime;
+    v.gain.gain.cancelScheduledValues(t);
+    v.gain.gain.setTargetAtTime(0, t, 0.05);
+    v.osc.stop(t + 0.4);
+    v.sub.stop(t + 0.4);
+    v.osc.onended = () => { v.gain.disconnect(); };
+    voices.forEach(shape);
+    app.dirty = true;
+  }
+
+  app.audio = {
+    init, update, noteOn, noteOff, move,
+    has: (id) => voices.has(id),
+    panic: () => Array.from(voices.keys()).forEach(noteOff),
+    reduction: () => (n ? Math.min(0, n.comp.reduction) : 0),
+    wave: () => {
+      if (!n) return null;
+      const data = new Uint8Array(n.analyser.fftSize);
+      n.analyser.getByteTimeDomainData(data);
+      return data;
+    },
+    stream: () => {
+      init();
+      const out = ac.createMediaStreamDestination();
+      n.clip.connect(out);
+      return out;
+    },
+    close: () => { if (ac) ac.close(); ac = null; n = null; voices.clear(); }
+  };
+}
+
+function handsModule(app) {
+  const VISION = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18';
+  const TIPS = [8, 12, 16, 20, 4];
+  let stream = null;
+  let starting = false;
+  let model = null;
+  let loading = false;
+  let lastDetect = 0;
+  let optionKey = '';
+  let generation = 0;
+  const H = app.hands = /** @type {any} */ ({ list: [], frame: null, status: '' });
+
+  H.rect = () => {
+    const src = H.frame.canvas;
+    const c = app.canvas;
+    const s = Math.max(c.width / src.width, c.height / src.height);
+    return { x: (c.width - src.width * s) / 2, y: (c.height - src.height * s) / 2, w: src.width * s, h: src.height * s };
+  };
+
+  function releaseHandNotes(keep) {
+    Array.from(app.voices.keys()).forEach((id) => {
+      if (String(id).startsWith('hand') && !(keep && keep.has(id))) app.audio.noteOff(id);
+    });
+  }
+
+  H.stop = () => {
+    generation++;
+    if (stream) app.env.api.stopCamera(stream);
+    stream = null;
+    starting = false;
+    H.frame = null;
+    H.list = [];
+    H.status = '';
+    releaseHandNotes();
+  };
+
+  H.start = async () => {
+    if (stream || starting) return;
+    starting = true;
+    const mine = ++generation;
+    H.status = 'Starting camera...';
+    app.dirty = true;
+    try {
+      const next = await app.env.api.requestCamera({ video: true });
+      if (mine !== generation) return app.env.api.stopCamera(next);
+      stream = next;
+      app.env.api.onCameraFrame((frame) => { if (stream) H.frame = frame; });
+    } catch (e) {
+      H.status = 'Camera unavailable. Allow access, then switch input again.';
+      starting = false;
+      app.dirty = true;
+      return;
+    }
+    starting = false;
+    if (model || loading) return;
+    loading = true;
+    H.status = 'Loading hand model...';
+    try {
+      const lib = await import(VISION + '/+esm');
+      const files = await lib.FilesetResolver.forVisionTasks(VISION + '/wasm');
+      model = await lib.HandLandmarker.createFromOptions(files, {
+        baseOptions: { modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task', delegate: 'GPU' },
+        runningMode: 'VIDEO',
+        numHands: 2
+      });
+      H.status = '';
+    } catch (e) {
+      H.status = 'Hand model could not load. Switch input to retry.';
+    }
+    loading = false;
+    app.dirty = true;
+  };
+
+  H.update = (now) => {
+    const s = app.settings;
+    const gap = s.perf === 'eco' ? 66 : 33;
+    if (s.inputMode !== 'hand' || !model || !H.frame || now - lastDetect < gap) return;
+    lastDetect = now;
+    const key = s.handCount + ':' + s.confidence;
+    if (key !== optionKey) {
+      optionKey = key;
+      model.setOptions({ numHands: Number(s.handCount), minHandDetectionConfidence: s.confidence, minHandPresenceConfidence: s.confidence, minTrackingConfidence: s.confidence });
+    }
+    const result = model.detectForVideo(H.frame.canvas, now);
+    const r = H.rect();
+    const previous = H.list;
+    const alpha = 1 - s.trackSmoothing;
+    const active = new Set();
+    H.list = (result.landmarks || []).map((lm, index) => {
+      // handedness keeps note ids stable when the two hands swap order
+      const side = result.handednesses && result.handednesses[index] ? result.handednesses[index][0].categoryName : String(index);
+      const old = previous.find((p) => p.side === side);
+      const pts = lm.map((p, i) => {
+        const x = r.x + (s.mirrorFeed ? 1 - p.x : p.x) * r.w;
+        const y = r.y + p.y * r.h;
+        return old ? { x: old.pts[i].x + (x - old.pts[i].x) * alpha, y: old.pts[i].y + (y - old.pts[i].y) * alpha } : { x, y };
+      });
+      const dist = (a, b) => Math.hypot(pts[a].x - pts[b].x, pts[a].y - pts[b].y);
+      const palm = dist(0, 9) || 1;
+      const pinching = dist(4, 8) / palm < (old && old.pinching ? 0.55 : 0.38);
+      let fingers = [8];
+      if (s.playGate === 'pinch') fingers = pinching ? [8] : [];
+      if (s.playGate === 'fingers') {
+        fingers = TIPS.filter((t) => (t === 4 ? dist(4, 17) > palm * 1.25 : dist(t, 0) > dist(t - 2, 0) * 1.2));
+      }
+      fingers.forEach((t) => {
+        const id = 'hand-' + side + '-' + t;
+        const nx = Math.max(0, Math.min(1, pts[t].x / app.canvas.width));
+        const ny = Math.max(0, Math.min(1, pts[t].y / app.canvas.height));
+        active.add(id);
+        if (app.audio.has(id)) app.audio.move(id, nx, ny);
+        else app.audio.noteOn(id, nx, ny);
+      });
+      return { side, pts, pinching, fingers };
+    });
+    releaseHandNotes(active);
+    app.dirty = true;
+  };
+}
+
+function visualsModule(app) {
+  const BONES = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+  const HW = 120;
+  const HH = 80;
+  let heat = new Float32Array(HW * HH);
+  let next = new Float32Array(HW * HH);
+  const heatCanvas = new OffscreenCanvas(HW, HH);
+  const heatCtx = heatCanvas.getContext('2d');
+  const image = heatCtx.createImageData(HW, HH);
+  let sparks = [];
+  app.BONES = BONES;
+
+  const rgb = (hex) => { const v = parseInt(hex.slice(1), 16); return [v >> 16 & 255, v >> 8 & 255, v & 255]; };
+
+  function step(dt) {
+    const s = app.settings;
+    const area = app.playArea();
+    const c = app.canvas;
+    if (s.showParticles) {
+      app.voices.forEach((v) => {
+        if (sparks.length < 80) sparks.push({ nx: v.nx, ny: v.ny, vx: (Math.random() - 0.5) * 0.15, vy: -Math.random() * 0.2, life: 0.6 });
+      });
+    }
+    sparks = sparks.filter((p) => { p.life -= dt; p.nx += p.vx * dt; p.ny += p.vy * dt; return p.life > 0; });
+    if (!s.thermalTrail) return;
+    const radius = Math.max(1, s.heatSize / c.width * HW);
+    app.voices.forEach((v) => {
+      const gx = (area.x + v.nx * area.w) / c.width * HW;
+      const gy = v.ny * HH;
+      for (let j = Math.max(0, Math.floor(gy - radius)); j <= Math.min(HH - 1, gy + radius); j++) {
+        for (let i = Math.max(0, Math.floor(gx - radius)); i <= Math.min(HW - 1, gx + radius); i++) {
+          const f = 1 - Math.hypot(i - gx, j - gy) / radius;
+          if (f > 0) heat[j * HW + i] = Math.min(1, heat[j * HW + i] + f * s.heatStrength * 0.3);
+        }
+      }
+    });
+    const keep = Math.exp(-s.heatDecay * dt * 1.6);
+    let hot = false;
+    for (let j = 0; j < HH; j++) {
+      for (let i = 0; i < HW; i++) {
+        const k = j * HW + i;
+        const blur = (heat[i ? k - 1 : k] + heat[i < HW - 1 ? k + 1 : k] + heat[j ? k - HW : k] + heat[j < HH - 1 ? k + HW : k]) / 4;
+        next[k] = (heat[k] + (blur - heat[k]) * s.heatDiffusion) * keep;
+        if (next[k] > 0.012) hot = true;
+      }
+    }
+    const swap = heat; heat = next; next = swap;
+    app.heatActive = hot;
+  }
+
+  function drawHeat(g) {
+    const s = app.settings;
+    const stops = (s.heatPalette === 'custom' ? [s.heatLow, s.heatMid, s.heatHigh] : app.PALETTES[s.heatPalette]).map(rgb);
+    for (let k = 0; k < heat.length; k++) {
+      const t = Math.min(1, heat[k] * 1.25);
+      const a = stops[t < 0.5 ? 0 : 1];
+      const b = stops[t < 0.5 ? 1 : 2];
+      const u = t < 0.5 ? t * 2 : t * 2 - 1;
+      for (let c = 0; c < 3; c++) image.data[k * 4 + c] = a[c] + (b[c] - a[c]) * u;
+      image.data[k * 4 + 3] = heat[k] < 0.012 ? 0 : Math.min(225, heat[k] * 650);
+    }
+    heatCtx.putImageData(image, 0, 0);
+    g.drawImage(heatCanvas, 0, 0, app.canvas.width, app.canvas.height);
+  }
+
+  // options.clean = artwork only, full width; options.transparent = no backdrop
+  function draw(g, options) {
+    const s = app.settings;
+    const W = app.canvas.width;
+    const H = app.canvas.height;
+    const area = options.clean ? { x: 0, w: W } : app.playArea();
+    g.clearRect(0, 0, W, H);
+    if (!options.transparent) {
+      g.fillStyle = '#111115';
+      g.fillRect(0, 0, W, H);
+      if (s.inputMode === 'hand' && app.hands.frame) {
+        const r = app.hands.rect();
+        g.save();
+        g.globalAlpha = s.cameraOpacity;
+        if (s.mirrorFeed) { g.translate(W, 0); g.scale(-1, 1); }
+        g.drawImage(app.hands.frame.canvas, r.x, r.y, r.w, r.h);
+        g.restore();
+      }
+    }
+    const lanes = app.lanes();
+    const count = lanes.length || 8;
+    const laneW = area.w / count;
+    g.textAlign = 'center';
+    g.textBaseline = 'alphabetic';
+    g.font = (laneW > 40 ? 12 : 9) + 'px system-ui, sans-serif';
+    for (let i = 0; i < count; i++) {
+      const x = area.x + i * laneW;
+      const root = lanes[i] && lanes[i].midi % 12 === app.rootMidi() % 12;
+      g.fillStyle = root ? s.themeColor : '#8a8a96';
+      g.globalAlpha = root ? 0.45 : 0.18;
+      g.fillRect(Math.round(x), 48, 1, H - 100);
+      g.globalAlpha = 1;
+      if (lanes[i]) g.fillText(lanes[i].name, x + laneW / 2, H - 30);
+    }
+    if (s.thermalTrail && app.heatActive) drawHeat(g);
+    app.voices.forEach((v) => {
+      const x = area.x + v.nx * area.w;
+      const y = v.ny * H;
+      g.fillStyle = s.themeColor;
+      if (v.lane >= 0) {
+        g.globalAlpha = 0.14;
+        g.fillRect(area.x + v.lane * laneW, 48, laneW, H - 100);
+        g.globalAlpha = 1;
+      }
+      g.fillRect(x - 11, y - 11, 22, 22);
+      g.fillStyle = '#ffffff';
+      g.font = '600 13px system-ui, sans-serif';
+      g.fillText(v.name, x, y - 18);
+    });
+    g.fillStyle = s.themeColor;
+    sparks.forEach((p) => g.fillRect(area.x + p.nx * area.w, p.ny * H, 3, 3));
+    if (s.showWaveform) {
+      const wave = app.audio.wave();
+      if (wave) {
+        g.strokeStyle = s.themeColor;
+        g.lineWidth = 2;
+        g.beginPath();
+        for (let i = 0; i < wave.length; i += 2) g.lineTo(area.x + i / (wave.length - 1) * area.w, H / 2 + (wave[i] - 128) / 128 * H * 0.25);
+        g.stroke();
+      }
+    }
+    if (s.inputMode === 'hand' && s.showSkeleton) {
+      g.strokeStyle = s.themeColor;
+      g.lineWidth = 2;
+      app.hands.list.forEach((hand) => {
+        g.beginPath();
+        BONES.forEach(([a, b]) => { g.moveTo(hand.pts[a].x, hand.pts[a].y); g.lineTo(hand.pts[b].x, hand.pts[b].y); });
+        g.stroke();
+      });
+    }
+    if (!options.clean) {
+      g.fillStyle = '#c9c9d2';
+      g.font = '13px system-ui, sans-serif';
+      const msg = s.inputMode === 'hand' && app.hands.status ? app.hands.status
+        : app.voices.size ? app.voices.size + ' notes   |   compressor ' + app.audio.reduction().toFixed(0) + ' dB'
+        : s.inputMode === 'hand' ? 'Show your hands: raised fingers play notes' : 'Touch with several fingers, or use keys Z–/ A–\' Q–]';
+      g.fillText(msg, area.x + area.w / 2, 30, area.w - 90);
+      if (app.hands.frame) { g.fillStyle = '#ff4d5e'; g.fillText('● CAMERA', area.x + area.w / 2, H - 9); }
+    }
+    g.globalAlpha = 1;
+  }
+
+  app.visuals = {
+    draw, step,
+    clearHeat: () => { heat.fill(0); next.fill(0); app.heatActive = false; },
+    busy: () => sparks.length > 0 || (app.settings.thermalTrail && app.heatActive)
+  };
+}
+
+function exportModule(app) {
+  let recording = null;
+
+  function save(blob, name) {
+    const a = document['createElement']('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = name;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+  }
+  // The Brik preview blocks file downloads, so text exports open as copyable code there
+  function text(name, content, type) {
+    if (app.env.standalone) save(new Blob([content], { type }), name);
+    else app.inspector.open(name, content);
+  }
+  const state = () => ({ version: 1, settings: app.settings, panels: app.panels });
+  const notes = () => Array.from(app.voices.values()).map((v) => ({ note: v.name, freq: v.freq, nx: v.nx, ny: v.ny }));
+  const json = () => JSON.stringify(Object.assign(state(), { canvas: { width: app.canvas.width, height: app.canvas.height }, notes: notes() }), null, 2);
+
+  function svg() {
+    const W = app.canvas.width;
+    const H = app.canvas.height;
+    const s = app.settings;
+    const lanes = app.lanes();
+    const count = lanes.length || 8;
+    const w = W / count;
+    let out = '<svg xmlns="http://www.w3.org/2000/svg" width="' + W + '" height="' + H + '" viewBox="0 0 ' + W + ' ' + H + '" font-family="sans-serif" text-anchor="middle">\n';
+    for (let i = 0; i < count; i++) {
+      out += '  <rect x="' + (i * w).toFixed(1) + '" y="48" width="1" height="' + (H - 100) + '" fill="#8a8a96" opacity="0.4"/>\n';
+      if (lanes[i]) out += '  <text x="' + ((i + 0.5) * w).toFixed(1) + '" y="' + (H - 30) + '" font-size="12" fill="#8a8a96">' + lanes[i].name + '</text>\n';
+    }
+    notes().forEach((n) => {
+      out += '  <rect x="' + (n.nx * W - 11).toFixed(1) + '" y="' + (n.ny * H - 11).toFixed(1) + '" width="22" height="22" fill="' + s.themeColor + '"/>\n';
+    });
+    if (s.inputMode === 'hand') {
+      app.hands.list.forEach((hand) => {
+        const d = app.BONES.map(([a, b]) => 'M' + hand.pts[a].x.toFixed(1) + ' ' + hand.pts[a].y.toFixed(1) + 'L' + hand.pts[b].x.toFixed(1) + ' ' + hand.pts[b].y.toFixed(1)).join('');
+        out += '  <path d="' + d + '" stroke="' + s.themeColor + '" stroke-width="2" fill="none"/>\n';
+      });
+    }
+    return out + '</svg>\n';
+  }
+
+  function html() {
+    const files = app.env.files;
+    const tag = 'scr' + 'ipt';
+    const sources = files.map((f) => f[1].toString()).join('\n\n');
+    const list = files.map((f) => '  [' + JSON.stringify(f[0]) + ', ' + f[1].name + ']').join(',\n');
+    const boot = JSON.stringify(JSON.parse(JSON.stringify(state())));
+    return [
+      '<!doctype html>',
+      '<html lang="en">',
+      '<head>',
+      '<meta charset="utf-8">',
+      '<meta name="viewport" content="width=device-width, initial-scale=1">',
+      '<title>Bass Theremin</title>',
+      '<style>html,body{margin:0;height:100%;background:#111115}canvas{display:block;width:100vw;height:100vh;object-fit:contain;touch-action:none}</style>',
+      '</head>',
+      '<body>',
+      '<canvas id="stage" width="' + app.canvas.width + '" height="' + app.canvas.height + '"></canvas>',
+      '<' + tag + '>',
+      sources,
+      '',
+      'standaloneBoot(' + boot + ', [\n' + list + '\n]);',
+      '</' + tag + '>',
+      '</body>',
+      '</html>',
+      ''
+    ].join('\n');
+  }
+
+  async function image(type, ext) {
+    const transparent = ext === 'png';
+    if (app.env.standalone) {
+      const off = new OffscreenCanvas(app.canvas.width, app.canvas.height);
+      app.visuals.draw(off.getContext('2d'), { clean: true, transparent });
+      save(await off.convertToBlob({ type, quality: 0.95 }), 'bass-theremin.' + ext);
+      return;
+    }
+    app.clean = { transparent };
+    app.visuals.draw(app.ctx, { clean: true, transparent });
+    try {
+      await app.env.api.capture({ format: ext, resolution: 1, quality: 0.95 });
+      app.toast(ext.toUpperCase() + ' sent to Brik export');
+    } catch (e) {
+      app.toast(ext.toUpperCase() + ' export failed here — use the standalone index.html');
+    }
+    setTimeout(() => { app.clean = null; app.dirty = true; }, 400);
+  }
+
+  function stop() {
+    if (!recording) return;
+    const current = recording;
+    recording = null;
+    clearTimeout(current.timer);
+    if (current.recorder) current.recorder.stop();
+    else {
+      app.env.api.stopRecording();
+      app.clean = null;
+    }
+    app.dirty = true;
+  }
+
+  function record(format) {
+    if (recording) return stop();
+    const seconds = Number(app.settings.clipLength);
+    const transparent = format === 'webm';
+    try {
+      if (app.env.standalone) {
+        // a detached copy of the stage records the artwork without the panels
+        const surface = app.canvas.cloneNode(false);
+        const g = surface['getContext']('2d');
+        app.visuals.draw(g, { clean: true, transparent });
+        const wanted = format === 'mp4' ? ['video/mp4;codecs=avc1,mp4a', 'video/mp4'] : ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm'];
+        const mimeType = wanted.find((m) => MediaRecorder.isTypeSupported(m));
+        if (!mimeType) return app.toast('This browser cannot record ' + format.toUpperCase());
+        const stream = surface['captureStream'](30);
+        app.audio.stream().stream.getAudioTracks().forEach((t) => stream.addTrack(t));
+        const recorder = new MediaRecorder(stream, { mimeType });
+        const chunks = [];
+        recorder.ondataavailable = (e) => chunks.push(e.data);
+        recorder.onstop = () => save(new Blob(chunks, { type: mimeType }), 'bass-theremin.' + format);
+        recorder.start();
+        recording = { recorder, g, transparent };
+      } else {
+        app.clean = { transparent };
+        app.visuals.draw(app.ctx, { clean: true, transparent });
+        app.env.api.startRecording({ format, transparent });
+        recording = { recorder: null };
+      }
+      recording.timer = setTimeout(stop, seconds * 1000);
+      app.toast('Recording ' + seconds + ' s — play now, Esc stops');
+    } catch (e) {
+      app.clean = null;
+      recording = null;
+      app.toast('Video recording is not available here');
+    }
+  }
+
+  app.exporter = {
+    state, html, svg, stop, record,
+    recording: () => !!recording,
+    frame: () => { if (recording && recording.g) app.visuals.draw(recording.g, { clean: true, transparent: recording.transparent }); },
+    json: () => text('bass-theremin-settings.json', json(), 'application/json'),
+    saveSvg: () => text('bass-theremin.svg', svg(), 'image/svg+xml'),
+    saveHtml: (name) => text(name, html(), 'text/html'),
+    png: () => image('image/png', 'png'),
+    jpg: () => image('image/jpeg', 'jpg')
+  };
+}
+
+function panelsModule(app) {
+  const ROW = 34;
+  const opts = (list) => list.map((v) => (Array.isArray(v) ? v : [v, v]));
+  const sec = (label) => ({ t: 'sec', label });
+  const range = (key, label, min, max, step) => ({ t: 'slider', key, label, min, max, step });
+  const flag = (key, label) => ({ t: 'toggle', key, label });
+  const pick = (key, label, list) => ({ t: 'choice', key, label, list: opts(list) });
+  const color = (key, label) => ({ t: 'color', key, label });
+  const act = (label, run) => ({ t: 'button', label, run });
+  const SWATCHES = ['#00F3FF', '#7CFF6B', '#FFD23F', '#FF8A3D', '#FF2D75', '#B57BFF', '#4D7CFF', '#FFFFFF', '#2A0A6B', '#FFF3B0'];
+
+  const LEFT = [
+    sec('Play'),
+    pick('perf', 'Performance', [['eco', 'Eco 30 fps'], ['full', 'Smooth 60 fps']]),
+    pick('inputMode', 'Input', [['touch', 'Touch + keys'], ['hand', 'Hand camera']]),
+    flag('hold', 'Hold notes (tap again off)'),
+    act('Stop all notes', () => app.audio.panic()),
+    sec('Hearing safety'),
+    range('volume', 'Master volume', 0, 1, 0.01),
+    range('compThreshold', 'Comp. threshold dB', -40, -12, 1),
+    range('compRatio', 'Comp. ratio', 2, 20, 1),
+    range('ceiling', 'Limiter ceiling dB', -24, -3, 1),
+    sec('Tuning'),
+    pick('scale', 'Scale', [['continuous', 'Continuous'], ['minor_pentatonic', 'Minor pent.'], ['major_pentatonic', 'Major pent.'], ['natural_minor', 'Natural minor'], ['dorian', 'Dorian'], ['phrygian', 'Phrygian'], ['blues', 'Blues'], ['chromatic', 'Chromatic']]),
+    pick('rootNote', 'Root note', app.NOTE_NAMES),
+    range('baseOctave', 'Base octave', 1, 4, 1),
+    range('portamento', 'Pitch glide', 0, 0.5, 0.01),
+    pick('yMapping', 'Y axis', [['filter_only', 'Filter'], ['filter_resonance', 'Filter + reso'], ['volume_filter', 'Volume + filter'], ['distortion_filter', 'Drive + filter']]),
+    sec('Tone'),
+    pick('oscShape', 'Wave', [['triangle', 'Triangle'], ['sawtooth', 'Sawtooth'], ['square', 'Square'], ['sine', 'Sine']]),
+    range('subBass', 'Sub bass', 0, 1, 0.05),
+    range('growl', 'Growl', 0, 1, 0.02),
+    sec('Effects'),
+    range('distortion', 'Distortion', 0, 1, 0.02),
+    range('bitcrush', 'Bitcrush', 0, 1, 0.02),
+    range('delay', 'Delay', 0, 1, 0.02),
+    range('reverb', 'Reverb', 0, 1, 0.02)
+  ];
+  const RIGHT = [
+    sec('Export'),
+    act('Settings + state (JSON)', () => app.exporter.json()),
+    act('PNG (transparent)', () => app.exporter.png()),
+    act('JPG', () => app.exporter.jpg()),
+    act('SVG', () => app.exporter.saveSvg()),
+    pick('clipLength', 'Clip length', [['5', '5 s'], ['10', '10 s'], ['20', '20 s'], ['60', '60 s']]),
+    act('WebM (transparent) rec / stop', () => app.exporter.record('webm')),
+    act('MP4 rec / stop', () => app.exporter.record('mp4')),
+    act('Reactive HTML', () => app.exporter.saveHtml('bass-theremin-reactive.html')),
+    act('Backup index.html', () => app.exporter.saveHtml('index.html')),
+    act('Code inspector  ( ` )', () => app.inspector.open()),
+    sec('Visuals'),
+    color('themeColor', 'Theme color'),
+    flag('showWaveform', 'Waveform'),
+    flag('showParticles', 'Sparks'),
+    act('Reset all settings', () => { app.audio.panic(); Object.assign(app.settings, app.DEFAULTS); app.apply('inputMode'); app.visuals.clearHeat(); }),
+    sec('Hand tracking'),
+    pick('handCount', 'Hands', ['2', '1']),
+    pick('playGate', 'Notes from', [['fingers', 'Raised fingers'], ['pinch', 'Pinch'], ['index', 'Index tips']]),
+    range('trackSmoothing', 'Smoothing', 0, 0.9, 0.05),
+    range('confidence', 'Confidence', 0.3, 0.9, 0.05),
+    range('cameraOpacity', 'Camera opacity', 0, 1, 0.05),
+    flag('mirrorFeed', 'Mirror feed'),
+    flag('showSkeleton', 'Hand skeleton'),
+    sec('Thermal trail'),
+    flag('thermalTrail', 'Thermal trail'),
+    pick('heatPalette', 'Palette', [['fire', 'Fire'], ['viridis', 'Viridis'], ['coolwarm', 'Cool-warm'], ['mono', 'Mono'], ['custom', 'Custom']]),
+    color('heatLow', 'Low heat (custom)'),
+    color('heatMid', 'Mid heat (custom)'),
+    color('heatHigh', 'High heat (custom)'),
+    range('heatSize', 'Brush size', 10, 90, 2),
+    range('heatStrength', 'Brush strength', 0.1, 1, 0.05),
+    range('heatDecay', 'Cooling', 0.1, 2, 0.05),
+    range('heatDiffusion', 'Diffusion', 0, 1, 0.05),
+    act('Clear heat', () => app.visuals.clearHeat())
+  ];
+
+  let hits = [];
+  const heights = { left: 0, right: 0 };
+  const rowHeight = (item) => (item.t === 'slider' ? 40 : item.t === 'color' ? 44 : ROW);
+
+  function layout(side, items) {
+    let y = 46 - app.panels.scroll[side];
+    let closed = false;
+    const x = side === 'left' ? 0 : app.canvas.width - app.PANEL_W;
+    const out = [];
+    items.forEach((item) => {
+      if (item.t === 'sec') closed = !!app.panels.closed[item.label];
+      else if (closed) return;
+      out.push({ side, item, x: x + 12, y, w: app.PANEL_W - 24, h: rowHeight(item) });
+      y += rowHeight(item);
+    });
+    heights[side] = y + app.panels.scroll[side];
+    return out;
+  }
+
+  function box(g, x, y, w, h, fill) { g.fillStyle = fill; g.fillRect(x, y, w, h); }
+  function label(g, text, x, y, fill, align, max) { g.fillStyle = fill; g.textAlign = align || 'left'; g.fillText(text, x, y, max); }
+
+  function drawRow(g, r) {
+    const { item, x, y, w, h } = r;
+    const value = app.settings[item.key];
+    const theme = app.settings.themeColor;
+    g.font = '12px system-ui, sans-serif';
+    if (item.t === 'sec') {
+      g.font = '700 12px system-ui, sans-serif';
+      label(g, (app.panels.closed[item.label] ? '▸ ' : '▾ ') + item.label.toUpperCase(), x, y + h / 2 + 3, '#ffffff');
+      box(g, x, y + h - 5, w, 1, '#34343e');
+    } else if (item.t === 'slider') {
+      label(g, item.label, x, y + 14, '#c9c9d2');
+      label(g, String(Number(value.toFixed(2))), x + w, y + 14, '#ffffff', 'right');
+      box(g, x, y + 25, w, 4, '#34343e');
+      const t = (value - item.min) / (item.max - item.min);
+      box(g, x, y + 25, w * t, 4, theme);
+      box(g, x + (w - 8) * t, y + 19, 8, 16, '#ffffff');
+    } else if (item.t === 'toggle') {
+      label(g, item.label, x, y + h / 2 + 4, '#c9c9d2');
+      box(g, x + w - 34, y + 9, 34, 16, value ? theme : '#34343e');
+      box(g, x + w - (value ? 15 : 32), y + 11, 13, 12, value ? '#111115' : '#9a9aa6');
+    } else if (item.t === 'choice') {
+      label(g, item.label, x, y + h / 2 + 4, '#c9c9d2', 'left', 88);
+      box(g, x + 92, y + 4, w - 92, h - 8, '#26262f');
+      const found = item.list.find((o) => o[0] === value);
+      label(g, '‹  ' + (found ? found[1] : value) + '  ›', x + 92 + (w - 92) / 2, y + h / 2 + 4, '#ffffff', 'center', w - 100);
+    } else if (item.t === 'color') {
+      label(g, item.label, x, y + 14, '#c9c9d2');
+      SWATCHES.forEach((c, i) => {
+        const sx = x + i * (w / SWATCHES.length);
+        if (c.toLowerCase() === String(value).toLowerCase()) box(g, sx, y + 19, 22, 22, '#ffffff');
+        box(g, sx + 3, y + 22, 16, 16, c);
+      });
+    } else {
+      box(g, x, y + 3, w, h - 6, '#26262f');
+      label(g, item.label, x + w / 2, y + h / 2 + 4, '#ffffff', 'center', w - 10);
+    }
+  }
+
+  function draw(g) {
+    const W = app.canvas.width;
+    const H = app.canvas.height;
+    hits = [];
+    g.textBaseline = 'alphabetic';
+    ['left', 'right'].forEach((side) => {
+      const open = app.panels[side];
+      const px = side === 'left' ? 0 : W - app.PANEL_W;
+      if (open) {
+        box(g, px, 0, app.PANEL_W, H, '#18181e');
+        const rows = layout(side, side === 'left' ? LEFT : RIGHT);
+        g.save();
+        g.beginPath();
+        g.rect(px, 44, app.PANEL_W, H - 44);
+        g.clip();
+        rows.forEach((r) => { if (r.y < H && r.y + r.h > 44) { drawRow(g, r); hits.push(r); } });
+        g.restore();
+        g.font = '700 13px system-ui, sans-serif';
+        label(g, side === 'left' ? 'SOUND' : 'STAGE + EXPORT', px + (side === 'left' ? 12 : 52), 27, app.settings.themeColor);
+      }
+      const bx = side === 'left' ? (open ? app.PANEL_W - 40 : 6) : (open ? px + 6 : W - 40);
+      box(g, bx, 6, 34, 32, '#2e2e39');
+      g.font = '700 15px system-ui, sans-serif';
+      label(g, open ? (side === 'left' ? '‹' : '›') : '☰', bx + 17, 27, '#ffffff', 'center');
+      hits.push({ item: { t: 'tab', side }, x: bx, y: 6, w: 34, h: 32 });
+    });
+  }
+
+  const sideAt = (p) => (app.panels.left && p.x < app.PANEL_W ? 'left' : app.panels.right && p.x > app.canvas.width - app.PANEL_W ? 'right' : null);
+
+  function scroll(side, dy) {
+    const max = Math.max(0, heights[side] - app.canvas.height + 12);
+    app.panels.scroll[side] = Math.max(0, Math.min(max, app.panels.scroll[side] + dy));
+    app.dirty = true;
+  }
+
+  function slide(r, p) {
+    const { item } = r;
+    const t = Math.max(0, Math.min(1, (p.x - r.x) / r.w));
+    const v = item.min + Math.round(t * (item.max - item.min) / item.step) * item.step;
+    app.settings[item.key] = Number(v.toFixed(3));
+    app.apply(item.key);
+  }
+
+  function tap(r, p) {
+    const { item } = r;
+    if (item.t === 'tab') app.panels[item.side] = !app.panels[item.side];
+    else if (item.t === 'sec') app.panels.closed[item.label] = !app.panels.closed[item.label];
+    else if (item.t === 'toggle') { app.settings[item.key] = !app.settings[item.key]; app.apply(item.key); }
+    else if (item.t === 'choice') {
+      const i = item.list.findIndex((o) => o[0] === app.settings[item.key]);
+      const dir = p.x < r.x + 92 + (r.w - 92) / 3 ? -1 : 1;
+      app.settings[item.key] = item.list[(i + dir + item.list.length) % item.list.length][0];
+      app.apply(item.key);
+    } else if (item.t === 'color') {
+      const i = Math.max(0, Math.min(SWATCHES.length - 1, Math.floor((p.x - r.x) / r.w * SWATCHES.length)));
+      app.settings[item.key] = SWATCHES[i];
+      app.apply(item.key);
+    } else if (item.t === 'button') item.run();
+    app.persist();
+    app.dirty = true;
+  }
+
+  const drags = new Map();
+  app.ui = {
+    draw, scroll, sideAt,
+    down: (id, p) => {
+      const tab = hits.find((r) => r.item.t === 'tab' && p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h);
+      const side = sideAt(p);
+      if (!tab && !side) return false;
+      const hit = tab || hits.find((r) => r.side === side && p.y >= 44 && p.y >= r.y && p.y < r.y + r.h);
+      if (hit && hit.item.t === 'slider') { drags.set(id, { slider: hit }); slide(hit, p); }
+      else drags.set(id, { hit, side, start: p, last: p.y, moved: false });
+      return true;
+    },
+    move: (id, p) => {
+      const d = drags.get(id);
+      if (!d) return false;
+      if (d.slider) slide(d.slider, p);
+      else if (d.side && (d.moved || Math.abs(p.y - d.start.y) > 8)) {
+        d.moved = true;
+        scroll(d.side, d.last - p.y);
+        d.last = p.y;
+      }
+      return true;
+    },
+    up: (id) => {
+      const d = drags.get(id);
+      if (!d) return false;
+      drags.delete(id);
+      // buttons fire on release, so a drag can scroll the panel instead
+      if (!d.slider && !d.moved && d.hit) tap(d.hit, d.start);
+      else app.persist();
+      return true;
+    }
+  };
+}
+
+function inspectorModule(app) {
+  const LH = 18;
+  const TOP = 52;
+  const TREE = 230;
+  const view = { open: false, file: 'src/main.js', line: 0, col: 0, from: -1, to: -1, extra: null, drag: null };
+  let cache = {};
+  let hits = [];
+  app.view = view;
+
+  const names = () => {
+    const list = ['index.html'].concat(app.env.files.map((f) => f[0]));
+    if (view.extra) list.push('export/' + view.extra.name);
+    return list;
+  };
+  function source(name) {
+    if (view.extra && name === 'export/' + view.extra.name) return view.extra.content;
+    if (name === 'index.html') return app.exporter.html();
+    const file = app.env.files.find((f) => f[0] === name);
+    return file ? file[1].toString() : '';
+  }
+  function lines() {
+    if (!cache[view.file]) cache[view.file] = source(view.file).split('\n');
+    return cache[view.file];
+  }
+
+  function copy(content) {
+    const onCopy = (e) => { e.clipboardData.setData('text/plain', content); e.preventDefault(); };
+    document.addEventListener('copy', onCopy);
+    const ok = document.execCommand('copy');
+    document.removeEventListener('copy', onCopy);
+    if (ok) app.toast('Copied ' + content.split('\n').length + ' lines');
+    else if (navigator.clipboard) navigator.clipboard.writeText(content).then(() => app.toast('Copied'), () => app.toast('Clipboard is blocked by the browser'));
+  }
+  const selection = () => (view.from < 0 ? lines().join('\n') : lines().slice(Math.min(view.from, view.to), Math.max(view.from, view.to) + 1).join('\n'));
+
+  function show(name) {
+    view.file = name;
+    view.line = view.col = 0;
+    view.from = view.to = -1;
+    app.dirty = true;
+  }
+
+  function draw(g) {
+    const W = app.canvas.width;
+    const H = app.canvas.height;
+    hits = [];
+    g.textBaseline = 'alphabetic';
+    g.fillStyle = '#0d1117';
+    g.fillRect(0, 0, W, H);
+    g.fillStyle = '#161b22';
+    g.fillRect(0, 0, W, TOP);
+    g.fillRect(0, TOP, TREE, H - TOP);
+    const button = (text, x, w, run) => {
+      g.fillStyle = '#2d333b';
+      g.fillRect(x, 10, w, 32);
+      g.fillStyle = '#e6edf3';
+      g.textAlign = 'center';
+      g.font = '600 13px system-ui, sans-serif';
+      g.fillText(text, x + w / 2, 31);
+      hits.push({ x, y: 10, w, h: 32, run });
+    };
+    button('Close (Esc)', W - 130, 116, () => close());
+    button('Copy all files', W - 270, 130, () => copy(names().filter((n) => n !== 'index.html').map((n) => '// ===== ' + n + ' =====\n' + source(n)).join('\n\n')));
+    button('Copy file', W - 385, 105, () => copy(lines().join('\n')));
+    button('Copy selection', W - 525, 130, () => copy(selection()));
+    g.textAlign = 'left';
+    g.fillStyle = '#e6edf3';
+    g.font = '700 14px system-ui, sans-serif';
+    g.fillText(view.file, TREE + 14, 31, W - TREE - 550);
+
+    g.font = '13px ui-monospace, Menlo, Consolas, monospace';
+    let y = TOP + 26;
+    let folder = '';
+    names().forEach((name) => {
+      const parts = name.split('/');
+      if (parts.length > 1 && parts[0] !== folder) {
+        folder = parts[0];
+        g.fillStyle = '#8b949e';
+        g.fillText('▾ ' + folder + '/', 14, y);
+        y += 24;
+      }
+      const indent = parts.length > 1 ? 32 : 14;
+      if (name === view.file) { g.fillStyle = '#264f78'; g.fillRect(0, y - 17, TREE, 24); }
+      g.fillStyle = '#e6edf3';
+      g.fillText(parts[parts.length - 1], indent, y, TREE - indent - 6);
+      hits.push({ x: 0, y: y - 17, w: TREE, h: 24, run: () => show(name) });
+      y += 24;
+    });
+
+    const code = lines();
+    const rows = Math.ceil((H - TOP) / LH);
+    g.save();
+    g.beginPath();
+    g.rect(TREE, TOP, W - TREE, H - TOP);
+    g.clip();
+    const keyword = /(\/\/.*$)|('(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|`[^`]*`)|\b(const|let|var|function|return|if|else|for|while|new|async|await|try|catch|import|null|true|false)\b|\b(\d+(?:\.\d+)?)\b/g;
+    const colors = ['#8b949e', '#a5d6ff', '#ff7b72', '#79c0ff'];
+    const cw = g.measureText('M').width;
+    for (let r = 0; r < rows; r++) {
+      const i = view.line + r;
+      if (i >= code.length) break;
+      const ly = TOP + r * LH + 14;
+      if (view.from >= 0 && i >= Math.min(view.from, view.to) && i <= Math.max(view.from, view.to)) {
+        g.fillStyle = '#264f78';
+        g.fillRect(TREE, ly - 13, W - TREE, LH);
+      }
+      g.fillStyle = '#6e7681';
+      g.textAlign = 'right';
+      g.fillText(String(i + 1), TREE + 44, ly);
+      g.textAlign = 'left';
+      const text = code[i].slice(view.col, view.col + 180);
+      g.fillStyle = '#e6edf3';
+      g.fillText(text, TREE + 58, ly);
+      for (const m of text.matchAll(keyword)) {
+        g.fillStyle = colors[m[1] ? 0 : m[2] ? 1 : m[3] ? 2 : 3];
+        g.fillText(m[0], TREE + 58 + m.index * cw, ly);
+      }
+    }
+    g.restore();
+    g.fillStyle = '#8b949e';
+    g.textAlign = 'right';
+    g.font = '11px system-ui, sans-serif';
+    g.fillText('Drag to select lines · Ctrl/Cmd+C copies · wheel or arrows scroll', W - 12, H - 8);
+  }
+
+  function scroll(dy, dx) {
+    view.line = Math.max(0, Math.min(Math.max(0, lines().length - 5), view.line + dy));
+    view.col = Math.max(0, view.col + dx);
+    app.dirty = true;
+  }
+  function open(name, content) {
+    app.audio.panic();
+    cache = {};
+    view.extra = name ? { name, content } : null;
+    view.open = true;
+    show(name ? 'export/' + name : view.file.startsWith('export/') ? 'src/main.js' : view.file);
+  }
+  function close() {
+    view.open = false;
+    view.drag = null;
+    app.dirty = true;
+  }
+  const lineAt = (p) => Math.max(0, Math.min(lines().length - 1, view.line + Math.floor((p.y - TOP) / LH)));
+
+  app.inspector = {
+    draw, open, close, scroll,
+    toggle: () => (view.open ? close() : open()),
+    copySelection: () => copy(selection()),
+    selectAll: () => { view.from = 0; view.to = lines().length - 1; app.dirty = true; },
+    down: (p) => {
+      const hit = hits.find((h) => p.x >= h.x && p.x <= h.x + h.w && p.y >= h.y && p.y <= h.y + h.h);
+      view.drag = hit ? { hit } : null;
+      if (!hit && p.x > TREE && p.y > TOP) {
+        view.from = view.to = lineAt(p);
+        view.drag = { select: true };
+        app.dirty = true;
+      }
+    },
+    move: (p) => {
+      if (!view.drag || !view.drag.select) return;
+      view.to = lineAt(p);
+      if (p.y > app.canvas.height - 24) scroll(1, 0);
+      if (p.y < TOP + 12) scroll(-1, 0);
+      app.dirty = true;
+    },
+    up: () => {
+      if (view.drag && view.drag.hit) view.drag.hit.run();
+      view.drag = null;
+      app.dirty = true;
+    }
+  };
+}
+
+function mainModule(app) {
+  const canvas = app.canvas;
+  const controls = app.env.controls;
+  const KEY_ROWS = [
+    ['KeyZ', 'KeyX', 'KeyC', 'KeyV', 'KeyB', 'KeyN', 'KeyM', 'Comma', 'Period', 'Slash'],
+    ['KeyA', 'KeyS', 'KeyD', 'KeyF', 'KeyG', 'KeyH', 'KeyJ', 'KeyK', 'KeyL', 'Semicolon', 'Quote'],
+    ['KeyQ', 'KeyW', 'KeyE', 'KeyR', 'KeyT', 'KeyY', 'KeyU', 'KeyI', 'KeyO', 'KeyP', 'BracketLeft', 'BracketRight']
+  ];
+  const listeners = [];
+  const touches = new Set();
+  let toast = { text: '', until: 0 };
+  let frameId = 0;
+  let last = performance.now();
+  let lastDraw = 0;
+  let size = '';
+  let applied = '';
+
+  const on = (target, type, fn, options) => { target.addEventListener(type, fn, options); listeners.push([target, type, fn, options]); };
+
+  app.toast = (text) => { toast = { text, until: performance.now() + 3500 }; app.dirty = true; };
+  app.apply = (key) => {
+    if (key === 'inputMode') {
+      app.audio.panic();
+      if (app.settings.inputMode === 'hand') app.hands.start();
+      else app.hands.stop();
+    }
+    if (key === 'hold' || key === 'scale' || key === 'rootNote' || key === 'baseOctave') app.audio.panic();
+    if (key === 'thermalTrail') app.visuals.clearHeat();
+    app.audio.update();
+    app.dirty = true;
+  };
+  app.persist = () => {
+    const snapshot = JSON.parse(JSON.stringify(app.exporter.state()));
+    applied = JSON.stringify(snapshot);
+    controls.set('canvasState', snapshot);
+  };
+
+  function applyState(snapshot) {
+    if (!snapshot || snapshot.version !== 1 || JSON.stringify(snapshot) === applied) return;
+    applied = JSON.stringify(snapshot);
+    const mode = app.settings.inputMode;
+    Object.assign(app.settings, app.DEFAULTS, snapshot.settings || {});
+    if (snapshot.panels) Object.assign(app.panels, JSON.parse(JSON.stringify(snapshot.panels)));
+    if (mode !== app.settings.inputMode) app.apply('inputMode');
+    app.audio.update();
+    app.dirty = true;
+  }
+
+  // Every finger is its own pointer id, so each one gets its own voice
+  function point(e) {
+    const area = app.playArea();
+    const p = app.env.api.getMousePos(e);
+    return { p, nx: Math.max(0, Math.min(1, (p.x - area.x) / area.w)), ny: Math.max(0, Math.min(1, p.y / canvas.height)) };
+  }
+
+  on(canvas, 'pointerdown', (e) => {
+    e.preventDefault();
+    canvas.focus();
+    try { canvas.setPointerCapture(e.pointerId); } catch (err) { /* synthetic pointer */ }
+    app.audio.init();
+    const { p, nx, ny } = point(e);
+    app.dirty = true;
+    if (app.view.open) return app.inspector.down(p);
+    if (!app.clean && app.ui.down(e.pointerId, p)) return;
+    if (app.settings.inputMode === 'hand') return;
+    if (app.settings.hold) {
+      const lane = app.pitchAt(nx);
+      const held = Array.from(app.voices.values()).find((v) => (lane.lane >= 0 ? v.lane === lane.lane : Math.abs(v.nx - nx) < 0.025));
+      if (held) return app.audio.noteOff(held.id);
+      return app.audio.noteOn('held-' + Math.round(nx * 1000), nx, ny);
+    }
+    touches.add(e.pointerId);
+    app.audio.noteOn('touch-' + e.pointerId, nx, ny);
+  });
+
+  on(canvas, 'pointermove', (e) => {
+    const { p, nx, ny } = point(e);
+    if (app.view.open) return app.inspector.move(p);
+    if (app.ui.move(e.pointerId, p)) return;
+    if (touches.has(e.pointerId)) app.audio.move('touch-' + e.pointerId, nx, ny);
+  });
+
+  const release = (e) => {
+    if (app.view.open) return app.inspector.up();
+    if (app.ui.up(e.pointerId)) return;
+    touches.delete(e.pointerId);
+    app.audio.noteOff('touch-' + e.pointerId);
+  };
+  on(canvas, 'pointerup', release);
+  on(canvas, 'pointercancel', release);
+  on(canvas, 'contextmenu', (e) => e.preventDefault());
+
+  on(canvas, 'wheel', (e) => {
+    const p = app.env.api.getMousePos(e);
+    if (app.view.open) {
+      e.preventDefault();
+      app.inspector.scroll(Math.sign(e.deltaY) * (e.shiftKey ? 0 : 3), Math.sign(e.shiftKey ? e.deltaY : e.deltaX) * 6);
+    } else if (app.ui.sideAt(p)) {
+      e.preventDefault();
+      e.stopPropagation();
+      app.ui.scroll(app.ui.sideAt(p), e.deltaY);
+    }
+  }, { passive: false });
+
+  on(window, 'keydown', (e) => {
+    if (e.code === 'Backquote') { e.preventDefault(); app.inspector.toggle(); return; }
+    if (app.view.open) {
+      const mod = e.ctrlKey || e.metaKey;
+      const moves = { ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -4], ArrowRight: [0, 4], PageUp: [-35, 0], PageDown: [35, 0], Home: [-1e6, -1e6], End: [1e6, 0] };
+      if (e.code === 'Escape') app.inspector.close();
+      else if (mod && e.code === 'KeyC') { e.preventDefault(); app.inspector.copySelection(); }
+      else if (mod && e.code === 'KeyA') { e.preventDefault(); app.inspector.selectAll(); }
+      else if (moves[e.code]) { e.preventDefault(); app.inspector.scroll(moves[e.code][0], moves[e.code][1]); }
+      return;
+    }
+    if (e.code === 'Escape') { app.exporter.stop(); app.audio.panic(); return; }
+    if (e.ctrlKey || e.metaKey || e.altKey || e.repeat) return;
+    const row = KEY_ROWS.findIndex((r) => r.includes(e.code));
+    if (row < 0) return;
+    e.preventDefault();
+    const lanes = app.lanes().length || 24;
+    const degree = (KEY_ROWS[row].indexOf(e.code) + row * 6) % lanes;
+    const id = 'key-' + e.code;
+    if (app.settings.hold && app.voices.has(id)) app.audio.noteOff(id);
+    else app.audio.noteOn(id, (degree + 0.5) / lanes, 0.62 - row * 0.12);
+  });
+  on(window, 'keyup', (e) => { if (!app.settings.hold) app.audio.noteOff('key-' + e.code); });
+  on(window, 'blur', () => { if (!app.settings.hold) app.audio.panic(); });
+
+  function frame(now) {
+    frameId = requestAnimationFrame(frame);
+    const eco = app.settings.perf === 'eco';
+    if (now - last < (eco ? 30 : 0)) return;
+    const dt = Math.min(0.05, (now - last) / 1000);
+    last = now;
+    app.hands.update(performance.now());
+    app.visuals.step(dt);
+    app.exporter.frame();
+    if (size !== canvas.width + 'x' + canvas.height) { size = canvas.width + 'x' + canvas.height; app.dirty = true; }
+    const moving = app.visuals.busy() || (app.voices.size && app.settings.showWaveform) || (app.hands.frame !== null);
+    // Idle stage: nothing moves, so nothing is repainted (a slow refresh covers host clears)
+    if (!app.dirty && !moving && now - lastDraw < 1000) return;
+    app.dirty = false;
+    lastDraw = now;
+    render();
+  }
+
+  function render() {
+    const g = app.ctx;
+    if (app.view.open) app.inspector.draw(g);
+    else if (app.clean) app.visuals.draw(g, { clean: true, transparent: app.clean.transparent });
+    else {
+      app.visuals.draw(g, { clean: false, transparent: false });
+      app.ui.draw(g);
+    }
+    if (!app.clean && performance.now() < toast.until) {
+      g.font = '600 13px system-ui, sans-serif';
+      const w = g.measureText(toast.text).width + 32;
+      g.fillStyle = '#ffffff';
+      g.fillRect((canvas.width - w) / 2, canvas.height - 84, w, 32);
+      g.fillStyle = '#111115';
+      g.textAlign = 'center';
+      g.fillText(toast.text, canvas.width / 2, canvas.height - 63);
+    }
+  }
+
+  canvas.tabIndex = 0;
+  canvas.style.outline = 'none';
+  canvas.style.touchAction = 'none';
+  // hidden host switch: false starts with both panels collapsed
+  const showPanels = (value) => { if (value === false) app.panels.left = app.panels.right = false; app.dirty = true; };
+  controls.onChange('showPanels', showPanels);
+  controls.onChange('canvasState', applyState);
+  applyState(controls.get('canvasState'));
+  showPanels(controls.get('showPanels'));
+  if (app.settings.inputMode === 'hand') app.hands.start();
+  render();
+  frameId = requestAnimationFrame(frame);
+
+  app.destroy = () => {
+    cancelAnimationFrame(frameId);
+    listeners.forEach(([t, type, fn, options]) => t.removeEventListener(type, fn, options));
+    app.exporter.stop();
+    app.hands.stop();
+    app.audio.close();
+  };
+}
+
+function startApp(env) {
+  const app = { env, canvas: env.canvas, ctx: env.ctx, dirty: true, clean: null, heatActive: false };
+  env.files.forEach((file) => { if (file[1] !== startApp && file[1].name.endsWith('Module')) file[1](app); });
+  return app;
+}
+
+function standaloneBoot(initialState, files) {
+  const canvas = /** @type {HTMLCanvasElement} */ (document.getElementById('stage'));
+  let stored = initialState;
+  const controls = { get: () => stored, set: (key, value) => { stored = value; }, onChange: () => {} };
+  let video = null;
+  let cameraTimer = 0;
+  const api = {
+    getMousePos: (e) => {
+      const r = canvas.getBoundingClientRect();
+      const s = Math.min(r.width / canvas.width, r.height / canvas.height);
+      return { x: (e.clientX - r.left - (r.width - canvas.width * s) / 2) / s, y: (e.clientY - r.top - (r.height - canvas.height * s) / 2) / s };
+    },
+    requestCamera: (constraints) => navigator.mediaDevices.getUserMedia(constraints),
+    onCameraFrame: (callback) => {
+      clearInterval(cameraTimer);
+      cameraTimer = setInterval(() => {
+        if (!video || !video.videoWidth) return;
+        const off = new OffscreenCanvas(video.videoWidth, video.videoHeight);
+        off.getContext('2d').drawImage(video, 0, 0);
+        callback({ canvas: off });
+      }, 40);
+    },
+    stopCamera: (stream) => { clearInterval(cameraTimer); stream.getTracks().forEach((t) => t.stop()); video = null; },
+    capture: () => {},
+    startRecording: () => {},
+    stopRecording: () => {}
+  };
+  const request = api.requestCamera;
+  api.requestCamera = async (constraints) => {
+    const stream = await request(constraints);
+    video = document['createElement']('video');
+    video.muted = true;
+    video.playsInline = true;
+    video.srcObject = stream;
+    await video.play();
+    return stream;
+  };
+  startApp({ canvas, ctx: canvas.getContext('2d'), controls, api, standalone: true, files });
+}
+
+function brikEntry() {
+  if (window['__bassThereminCleanup']) window['__bassThereminCleanup']();
+  const files = [
+    ['src/config.js', configModule],
+    ['src/audio.js', audioModule],
+    ['src/hands.js', handsModule],
+    ['src/visuals.js', visualsModule],
+    ['src/export.js', exportModule],
+    ['src/panels.js', panelsModule],
+    ['src/inspector.js', inspectorModule],
+    ['src/main.js', mainModule],
+    ['src/app.js', startApp],
+    ['src/standalone.js', standaloneBoot],
+    ['src/brik-entry.js', brikEntry]
+  ];
+  const app = startApp({ canvas, ctx, controls, api: CanvasRuntimeAPI, standalone: false, files });
+  window['__bassThereminCleanup'] = app.destroy;
+  window['__brikCleanFrame'] = () => app.visuals.draw(app.ctx, { clean: true, transparent: app.clean ? app.clean.transparent : false });
+  window['renderHighResolution'] = (target) => {
+    const g = target.getContext('2d');
+    g.save();
+    g.scale(target.width / app.canvas.width, target.height / app.canvas.height);
+    app.visuals.draw(g, { clean: true, transparent: app.clean ? app.clean.transparent : false });
+    g.restore();
+  };
+  if (CanvasRuntimeAPI.provideVector) CanvasRuntimeAPI.provideVector(() => app.exporter.svg());
+}
+
+standaloneBoot({"version":1,"settings":{"perf":"eco","inputMode":"touch","hold":false,"scale":"dorian","rootNote":"C","baseOctave":4,"portamento":0,"yMapping":"filter_resonance","oscShape":"sawtooth","subBass":0,"growl":0.14,"distortion":0,"bitcrush":0,"delay":0,"reverb":0,"volume":0.77,"compThreshold":-24,"compRatio":6,"ceiling":-8,"themeColor":"#FFF3B0","showWaveform":false,"showParticles":false,"handCount":"2","playGate":"pinch","trackSmoothing":0,"confidence":0.6,"cameraOpacity":0.55,"mirrorFeed":true,"showSkeleton":false,"thermalTrail":false,"heatPalette":"fire","heatLow":"#2a0a6b","heatMid":"#ff2d75","heatHigh":"#fff3b0","heatSize":36,"heatStrength":0.6,"heatDecay":0.6,"heatDiffusion":0.5,"clipLength":"10"},"panels":{"left":true,"right":false,"closed":{"Effects":false,"Hand tracking":false,"Thermal trail":true,"Export":true,"Visuals":true},"scroll":{"left":0,"right":0}}}, [
+  ["src/config.js", configModule],
+  ["src/audio.js", audioModule],
+  ["src/hands.js", handsModule],
+  ["src/visuals.js", visualsModule],
+  ["src/export.js", exportModule],
+  ["src/panels.js", panelsModule],
+  ["src/inspector.js", inspectorModule],
+  ["src/main.js", mainModule],
+  ["src/app.js", startApp],
+  ["src/standalone.js", standaloneBoot],
+  ["src/brik-entry.js", brikEntry]
+]);
+</script>
+</body>
+</html>
